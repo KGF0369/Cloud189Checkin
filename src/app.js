@@ -1,4 +1,5 @@
 require("dotenv").config();
+const crypto = require("crypto");
 const {
   CloudClient,
   FileTokenStore,
@@ -18,61 +19,95 @@ sdkLogger.configure({
 // 个人任务签到
 const doUserTask = async (cloudClient, logger) => {
   const result = await cloudClient.userSign()
-  const netdiskBonus = result.isSign? 0: result.netdiskBonus
+  const netdiskBonus = result.isSign ? 0 : result.netdiskBonus
   logger.info(`个人签到任务: 获得 ${netdiskBonus}M 空间`);
 };
 
-const run = async (userName, password, userSizeInfoMap, logger) => {
-  if (userName && password) {
-    const before = Date.now();
-    try {
-      logger.log("开始执行");
-      const cloudClient = new CloudClient({
-        username: userName,
-        password,
-        token: new FileTokenStore(`${tokenDir}/${userName}.json`),
-      });
-      const beforeUserSizeInfo = await cloudClient.getUserSizeInfo();
-      userSizeInfoMap.set(userName, {
-        cloudClient,
-        userSizeInfo: beforeUserSizeInfo,
-        logger,
-      });
-      await Promise.all([doUserTask(cloudClient, logger)]);
-    } catch (e) {
-      if (e.response) {
-        logger.log(`请求失败: ${e.response.statusCode}, ${e.response.body}`);
-      } else {
-        logger.error(e);
-      }
-      if (e.code === "ECONNRESET" || e.code === "ETIMEDOUT") {
-        logger.error("请求超时");
-        throw e;
-      }
-    } finally {
-      logger.log(
-        `执行完毕, 耗时 ${((Date.now() - before) / 1000).toFixed(2)} 秒`
-      );
+// 取 SSON cookie 裸值（不带 "SSON=" 前缀），兼容多种字段名
+// 优先级：账号对象里的字段 > 全局 TY_SSON
+const getSsonCookie = (account) =>
+  account.sson || account.ssonCookie || account.cookie || process.env.TY_SSON || "";
+
+// 生成稳定的 token 缓存文件名，保证 GitHub Cache 能跨次复用
+const tokenKey = (account, ssonCookie) => {
+  if (account.userName) return String(account.userName);
+  if (!ssonCookie) return "sson-empty";
+  return "sson-" + crypto.createHash("sha256").update(ssonCookie).digest("hex").slice(0, 16);
+};
+
+// 单个账号执行：优先用缓存 token，其次 SSON cookie，最后才回落账密
+const run = async (account, userSizeInfoMap, logger) => {
+  const { userName, password } = account;
+  const ssonCookie = getSsonCookie(account);
+  const id = tokenKey(account, ssonCookie);
+
+  // 三种凭证都没有就跳过
+  if (!userName && !password && !ssonCookie) {
+    logger.log("未找到任何凭证（userName/password 或 sson），跳过");
+    return;
+  }
+
+  const before = Date.now();
+  try {
+    logger.log("开始执行");
+    const tokenStore = new FileTokenStore(`${tokenDir}/${id}.json`);
+    const cloudClient = new CloudClient({
+      username: userName,
+      password,
+      ssonCookie, // 裸 SSON 值；SDK 内部会拼成 Cookie: SSON=xxx
+      token: tokenStore, // 复用 GitHub Cache 里的 token，避免每次都重新登录
+    });
+
+    // 触发登录（内部按 缓存token > refresh > ssonCookie > 账密 顺序尝试）
+    const beforeUserSizeInfo = await cloudClient.getUserSizeInfo();
+    userSizeInfoMap.set(id, {
+      cloudClient,
+      userSizeInfo: beforeUserSizeInfo,
+      logger,
+    });
+    await Promise.all([doUserTask(cloudClient, logger)]);
+  } catch (e) {
+    if (e.response) {
+      logger.log(`请求失败: ${e.response.statusCode}, ${e.response.body}`);
+    } else {
+      logger.error(e);
     }
+    if (e.code === "ECONNRESET" || e.code === "ETIMEDOUT") {
+      logger.error("请求超时");
+      throw e;
+    }
+  } finally {
+    logger.log(
+      `执行完毕, 耗时 ${((Date.now() - before) / 1000).toFixed(2)} 秒`
+    );
   }
 };
 
+// 若 accounts.js 没读到账号，但配了全局 TY_SSON，则构造一个单账号
+if (accounts.length === 0 && process.env.TY_SSON) {
+  accounts.push({
+    userName: process.env.TY_USERNAME || "sson-account",
+    sson: process.env.TY_SSON,
+  });
+}
+
 // 开始执行程序
 async function main() {
-  //  用于统计实际容量变化
+  // 用于统计实际容量变化
   const userSizeInfoMap = new Map();
   for (let index = 0; index < accounts.length; index++) {
     const account = accounts[index];
-    const { userName, password } = account;
-    const userNameInfo = mask(userName, 3, 7);
-    const logger = log4js.getLogger(userName);
+    const ssonCookie = getSsonCookie(account);
+    const id = tokenKey(account, ssonCookie);
+    const userNameInfo = mask(String(id), 3, 7);
+    const logger = log4js.getLogger(String(id));
     logger.addContext("user", userNameInfo);
-    await run(userName, password, userSizeInfoMap, logger);
+    await run(account, userSizeInfoMap, logger);
   }
 
-  //数据汇总
+  // 数据汇总
   for (const [
-    userName,
+    id,
     { cloudClient, userSizeInfo, logger },
   ] of userSizeInfoMap) {
     const afterUserSizeInfo = await cloudClient.getUserSizeInfo();
@@ -106,7 +141,7 @@ async function main() {
 (async () => {
   try {
     await main();
-    //等待日志文件写入
+    // 等待日志文件写入
     await delay(1000);
   } finally {
     const logs = catLogs();
